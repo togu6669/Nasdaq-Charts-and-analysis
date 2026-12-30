@@ -16,6 +16,8 @@ def create_layout():
 
         dcc.Store(id="ticker-history", storage_type="local", data=["INTC"]),
         dcc.Store(id="indicator-history", storage_type="memory", data={}),
+        dcc.Interval(id="quote-refresh", interval=60_000, n_intervals=0),
+        dcc.Interval(id="market-trend-refresh", interval=21_600_000, n_intervals=0),
 
         # --- Controls in one row ---
         html.Div([
@@ -69,6 +71,43 @@ def create_layout():
                     style={"width": "62px", "height": "26px", "padding": "2px 5px", "fontSize": "12px", "fontFamily": "Arial, Helvetica, sans-serif"}
                 )
             ], style={"display": "flex", "flexDirection": "column", "gap": "3px"}),
+
+            html.Div([
+                html.Label("Chart Height (px)", style={"fontSize": "11px", "fontFamily": "Arial, Helvetica, sans-serif"}),
+                dcc.Slider(
+                    id="chart-height",
+                    min=400,
+                    max=1000,
+                    step=50,
+                    value=700,
+                    marks={400: "400", 700: "700", 1000: "1000"},
+                    updatemode="mouseup",
+                    tooltip={"placement": "bottom", "always_visible": False},
+                    included=False,
+                    className="chart-height-slider",
+                ),
+            ], style={"display": "flex", "flexDirection": "column", "gap": "2px", "width": "155px", "padding": "0 4px"}),
+
+            html.Div([
+                html.Label("Next Earnings", style={"fontSize": "11px", "fontFamily": "Arial, Helvetica, sans-serif"}),
+                html.Div(
+                    id="earnings-date",
+                    children="N/A",
+                    style={
+                        "minWidth": "105px",
+                        "height": "26px",
+                        "padding": "2px 7px",
+                        "border": "1px solid #cccccc",
+                        "borderRadius": "4px",
+                        "backgroundColor": "white",
+                        "fontSize": "12px",
+                        "fontWeight": "bold",
+                        "lineHeight": "22px",
+                        "textAlign": "center",
+                        "fontFamily": "Arial, Helvetica, sans-serif",
+                    },
+                ),
+            ], style={"display": "flex", "flexDirection": "column", "gap": "3px"}),
         ], style={
             "display": "flex",
             "gap": "12px",
@@ -77,6 +116,18 @@ def create_layout():
             "flexWrap": "wrap",
             "fontFamily": "Arial, Helvetica, sans-serif"
         }),
+
+        html.Div(
+            id="live-quote-panel",
+            children=html.Div("Loading quote...", style={"color": "#757575"}),
+            style={"marginBottom": "12px"},
+        ),
+
+        html.Div(
+            id="market-trend-panel",
+            children=html.Div("Loading S&P 500 market breadth...", style={"color": "#757575"}),
+            style={"marginBottom": "12px"},
+        ),
 
         # --- Metrics row ---
         html.Div([
@@ -104,7 +155,7 @@ def create_layout():
                 "marginBottom": "7px"
             }),
 
-            # Row 4: Mean-reversion entry signal (always visible)
+            # Row 4: Strategy signals and current risk plans (always visible)
             html.Div(id="signal-info", style={
                 "display": "flex",
                 "flexWrap": "wrap",

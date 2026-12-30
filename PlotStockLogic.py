@@ -1,4 +1,7 @@
 from dash import Input, Output, State, html
+from AflABC import latest_abc_pattern
+from AflTrendUS import sp500_breadth
+from time import time
 import yfinance as yf
 from plotly.subplots import make_subplots
 import plotly.graph_objects as go
@@ -61,6 +64,92 @@ def buy_signal_series(close):
     return (disparity < 92) & (rsi(close) < 35)
 
 
+def pullback_signal_series(data):
+    """Trend pullback: rising SMA50, recent EMA20 touch, then bullish reclaim."""
+    close = data["Close"]
+    ema20 = close.ewm(span=20, adjust=False, min_periods=20).mean()
+    sma50 = close.rolling(50, min_periods=50).mean()
+    recent_touch = (data["Low"] <= ema20).shift(1).rolling(5, min_periods=1).max().fillna(0).astype(bool)
+    trend_up = (close > sma50) & (sma50 > sma50.shift(10))
+    reclaim = (
+        (close > ema20)
+        & (close.shift(1) <= ema20.shift(1))
+        & (close > data["High"].shift(1))
+    )
+    return trend_up & recent_touch & reclaim
+
+
+def breakout_signal_series(data):
+    """Breakout: close above prior 20-session high on at least 1.5x volume."""
+    resistance = data["High"].shift(1).rolling(20, min_periods=20).max()
+    average_volume = data["Volume"].shift(1).rolling(20, min_periods=20).mean()
+    return (data["Close"] > resistance) & (data["Volume"] >= 1.5 * average_volume)
+
+
+def candlestick_pattern_series(data):
+    """Return boolean series for common bullish and bearish candle patterns."""
+    open_ = data["Open"]
+    high = data["High"]
+    low = data["Low"]
+    close = data["Close"]
+
+    body_top = pd.concat([open_, close], axis=1).max(axis=1)
+    body_bottom = pd.concat([open_, close], axis=1).min(axis=1)
+    body = body_top - body_bottom
+    candle_range = (high - low).replace(0, np.nan)
+    upper_wick = high - body_top
+    lower_wick = body_bottom - low
+
+    # Pin bars: long wick at least twice the body, a small opposite wick,
+    # and the close in the outer 35% of the candle range.
+    safe_body = body.replace(0, np.finfo(float).eps)
+    bullish_pin = (
+        (lower_wick >= 2 * safe_body)
+        & (upper_wick <= safe_body)
+        & ((close - low) / candle_range >= 0.65)
+    )
+    bearish_pin = (
+        (upper_wick >= 2 * safe_body)
+        & (lower_wick <= safe_body)
+        & ((high - close) / candle_range >= 0.65)
+    )
+
+    previous_open = open_.shift(1)
+    previous_close = close.shift(1)
+    previous_top = pd.concat([previous_open, previous_close], axis=1).max(axis=1)
+    previous_bottom = pd.concat([previous_open, previous_close], axis=1).min(axis=1)
+
+    inside_bar = (high < high.shift(1)) & (low > low.shift(1))
+    bullish_engulfing = (
+        (previous_close < previous_open)
+        & (close > open_)
+        & (open_ <= previous_bottom)
+        & (close >= previous_top)
+    )
+    bearish_engulfing = (
+        (previous_close > previous_open)
+        & (close < open_)
+        & (open_ >= previous_top)
+        & (close <= previous_bottom)
+    )
+    piercing_line = (
+        (previous_close < previous_open)
+        & (close > open_)
+        & (open_ < previous_close)
+        & (close > (previous_open + previous_close) / 2)
+        & (close < previous_open)
+    )
+
+    return {
+        "Bullish pin bar": bullish_pin.fillna(False),
+        "Bearish pin bar": bearish_pin.fillna(False),
+        "Inside bar": inside_bar.fillna(False),
+        "Bullish engulfing": bullish_engulfing.fillna(False),
+        "Bearish engulfing": bearish_engulfing.fillna(False),
+        "Piercing line": piercing_line.fillna(False),
+    }
+
+
 def entry_signal(disparity, rsi_value):
     """
     Classify a mean-reversion long entry from disparity and RSI.
@@ -96,6 +185,53 @@ def calc_growth(series):
         if prev != 0:
             return f"{(latest - prev) / abs(prev) * 100:.2f}%"
     return "N/A"
+
+
+def next_earnings_date(calendar):
+    """Return the next earnings date from the calendar shapes yfinance uses."""
+    if calendar is None:
+        return None
+
+    values = []
+    if isinstance(calendar, pd.DataFrame):
+        for label in calendar.index:
+            if str(label).strip().lower() == "earnings date":
+                values.extend(np.asarray(calendar.loc[label]).reshape(-1).tolist())
+        for label in calendar.columns:
+            if str(label).strip().lower() == "earnings date":
+                values.extend(calendar[label].tolist())
+    elif isinstance(calendar, pd.Series):
+        for label, value in calendar.items():
+            if str(label).strip().lower() == "earnings date":
+                values.append(value)
+    elif isinstance(calendar, dict):
+        for label, value in calendar.items():
+            if str(label).strip().lower() == "earnings date":
+                values.append(value)
+    else:
+        values.append(calendar)
+
+    def flatten(items):
+        for item in items:
+            if isinstance(item, (list, tuple, np.ndarray, pd.Series, pd.Index)):
+                yield from flatten(item)
+            else:
+                yield item
+
+    today = pd.Timestamp.now().date()
+    upcoming = []
+    for value in flatten(values):
+        try:
+            parsed = pd.Timestamp(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if pd.isna(parsed):
+            continue
+        earnings_day = parsed.date()
+        if earnings_day >= today:
+            upcoming.append(earnings_day)
+
+    return min(upcoming) if upcoming else None
 
 def register_callbacks(app):
 
@@ -134,23 +270,25 @@ def register_callbacks(app):
         Output("fundamental-info", "children"),
         Output("profit-info", "children"),
         Output("signal-info", "children"),
+        Output("earnings-date", "children"),
         Input("ticker-input", "value"),
         Input("period-dropdown", "value"),
         Input("chart-type", "value"),
         Input("wilder-days", "value"),
+        Input("chart-height", "value"),
     )
-    def update_chart(ticker, period, chart_type, wilder_days):
+    def update_chart(ticker, period, chart_type, wilder_days, chart_height):
         if not ticker:
-            return go.Figure(), {}, [], [], []
+            return go.Figure(), {}, [], [], [], "N/A"
 
         stock = yf.Ticker(ticker)
         df = stock.history(period=period)
         if df.empty:
-            return go.Figure(), {}, [], [], []
+            return go.Figure(), {}, [], [], [], "N/A"
 
-        # Keep enough warm-up history for rolling volatility measures, even
-        # when the visible chart range is shorter than their lookback window.
-        indicator_df = df if len(df) >= 21 else stock.history(period="6mo")
+        # Keep enough warm-up history for the 100-session BestTrend and the
+        # pivot history used by the AFL ABC pattern.
+        indicator_df = df if len(df) >= 200 else stock.history(period="2y")
         if indicator_df.empty:
             indicator_df = df
         previous_close = indicator_df["Close"].shift(1)
@@ -164,6 +302,18 @@ def register_callbacks(app):
         log_returns = np.log(indicator_df["Close"] / indicator_df["Close"].shift(1))
         hv20 = log_returns.rolling(20).std(ddof=1) * np.sqrt(252) * 100
         rsi14 = rsi(indicator_df["Close"])
+        buy_signals = buy_signal_series(indicator_df["Close"]).reindex(df.index).fillna(False).astype(bool)
+        pullback_signals = pullback_signal_series(indicator_df).reindex(df.index).fillna(False).astype(bool)
+        breakout_signals = breakout_signal_series(indicator_df).reindex(df.index).fillna(False).astype(bool)
+        candle_patterns = candlestick_pattern_series(df)
+        abc_pattern = latest_abc_pattern(indicator_df)
+        visible_abc = None
+        if abc_pattern:
+            visible_start = df.index.min()
+            visible_end = df.index.max()
+            pattern_dates = [point[0] for point in abc_pattern["points"]]
+            if all(visible_start <= point_date <= visible_end for point_date in pattern_dates):
+                visible_abc = abc_pattern
 
         # Align the indicator values to the visible chart dates and keep
         # their warm-up data from indicator_df when the selected period is short.
@@ -194,14 +344,18 @@ def register_callbacks(app):
                 "hv20": json_number(hv20_visible.loc[index]),
                 "atrp14": json_number(atrp14_visible.loc[index]),
                 "rsi14": json_number(rsi14_visible.loc[index]),
+                "candle_patterns": [
+                    name for name, matches in candle_patterns.items()
+                    if bool(matches.loc[index])
+                ],
             }
 
         # --- Chart ---
         fig = make_subplots(
             rows=2, cols=1,
             shared_xaxes=True,
-            vertical_spacing=0.05,
-            row_heights=[0.67, 0.33],
+            vertical_spacing=0.04,
+            row_heights=[0.78, 0.22],
         )
 
         # Candlestick / line
@@ -243,9 +397,7 @@ def register_callbacks(app):
             name=f"Wilder {wilder_days}d"
         ), row=1, col=1)
 
-        # Historical buy signals, marked at each bar's low so they sit
-        # below the candles instead of covering them.
-        buy_signals = buy_signal_series(df["Close"])
+        # Historical mean-reversion signals.
         if buy_signals.any():
             signal_days = df[buy_signals]
             fig.add_trace(go.Scatter(
@@ -262,6 +414,77 @@ def register_callbacks(app):
                 hovertemplate="Buy signal<br>%{x|%Y-%m-%d}<extra></extra>",
             ), row=1, col=1)
 
+        if pullback_signals.any():
+            signal_days = df[pullback_signals]
+            fig.add_trace(go.Scatter(
+                x=signal_days.index,
+                y=signal_days["Low"] * 0.97,
+                mode="markers",
+                name="Trend pullback",
+                marker=dict(symbol="triangle-up", size=10, color="#00897b"),
+                hovertemplate="Trend pullback signal<br>%{x|%Y-%m-%d}<extra></extra>",
+            ), row=1, col=1)
+
+        if breakout_signals.any():
+            signal_days = df[breakout_signals]
+            fig.add_trace(go.Scatter(
+                x=signal_days.index,
+                y=signal_days["Low"] * 0.955,
+                mode="markers",
+                name="20-session breakout",
+                marker=dict(symbol="diamond", size=10, color="#7e57c2"),
+                hovertemplate="20-session breakout signal<br>%{x|%Y-%m-%d}<extra></extra>",
+            ), row=1, col=1)
+
+        pattern_styles = {
+            "Bullish pin bar": ("triangle-up", "#00897b", "low", 0),
+            "Bearish pin bar": ("triangle-down", "#e53935", "high", 0),
+            "Inside bar": ("square", "#546e7a", "low", 1),
+            "Bullish engulfing": ("diamond", "#2e7d32", "low", 2),
+            "Bearish engulfing": ("diamond", "#c62828", "high", 1),
+            "Piercing line": ("star", "#1565c0", "low", 3),
+        }
+        candle_range_visible = df["High"] - df["Low"]
+        for pattern_name, matches in candle_patterns.items():
+            if not matches.any():
+                continue
+            signal_days = df[matches]
+            symbol, color, side, lane = pattern_styles[pattern_name]
+            candle_gap = np.maximum(
+                0.45 * candle_range_visible.loc[signal_days.index],
+                0.0025 * signal_days["Close"].abs(),
+            ) + lane * 0.35 * candle_range_visible.loc[signal_days.index]
+            marker_y = (
+                signal_days["Low"] - candle_gap
+                if side == "low"
+                else signal_days["High"] + candle_gap
+            )
+            fig.add_trace(go.Scatter(
+                x=signal_days.index,
+                y=marker_y,
+                mode="markers",
+                name=pattern_name,
+                marker=dict(symbol=symbol, size=9, color=color, line=dict(width=1, color="white")),
+                hovertemplate=f"{pattern_name}<br>%{{x|%Y-%m-%d}}<extra></extra>",
+            ), row=1, col=1)
+
+        if visible_abc:
+            abc_points = visible_abc["points"]
+            fig.add_trace(go.Scatter(
+                x=[point[0] for point in abc_points],
+                y=[point[1] for point in abc_points],
+                text=[point[2] for point in abc_points],
+                mode="lines+markers+text",
+                textposition="top center",
+                name=visible_abc["type"],
+                line=dict(color="#ef6c00", width=2),
+                marker=dict(size=8, color="#ef6c00", line=dict(width=1, color="white")),
+                hovertemplate=(
+                    "%{text}<br>%{x|%Y-%m-%d}<br>$%{y:.2f}"
+                    "<extra>" + visible_abc["type"] + "</extra>"
+                ),
+            ), row=1, col=1)
+
         # Volume
         fig.add_trace(go.Bar(
             x=df.index,
@@ -271,6 +494,8 @@ def register_callbacks(app):
         ), row=2, col=1)
 
         fig.update_layout(
+            height=max(400, min(1000, int(chart_height or 700))),
+            margin=dict(l=50, r=25, t=35, b=35),
             hovermode="x",
             xaxis=dict(showspikes=True, spikemode="across"),
             xaxis2=dict(showspikes=True, spikemode="across"),
@@ -281,6 +506,24 @@ def register_callbacks(app):
 
         # --- Static metrics ---
         info = stock.info
+        try:
+            upcoming_earnings = next_earnings_date(stock.calendar)
+        except Exception:
+            upcoming_earnings = None
+        if upcoming_earnings is None:
+            earnings_timestamps = []
+            for key in ("earningsTimestampStart", "earningsTimestamp", "earningsTimestampEnd"):
+                value = info.get(key)
+                if value is None:
+                    continue
+                if isinstance(value, (int, float, np.integer, np.floating)):
+                    parsed_value = pd.to_datetime(value, unit="s", errors="coerce")
+                else:
+                    parsed_value = pd.to_datetime(value, errors="coerce")
+                if not pd.isna(parsed_value):
+                    earnings_timestamps.append(parsed_value)
+            upcoming_earnings = next_earnings_date({"Earnings Date": earnings_timestamps})
+        earnings_text = upcoming_earnings.strftime("%Y-%m-%d") if upcoming_earnings else "N/A"
         pe_ratio = info.get("trailingPE","N/A")
         pb_ratio = info.get("priceToBook","N/A")
         current_ratio = info.get("currentRatio","N/A")
@@ -308,9 +551,9 @@ def register_callbacks(app):
         # --- Entry signal ---
         # The thresholds were calibrated on a 14-day Wilder span, so the
         # signal is always evaluated on 14 regardless of the chart setting.
-        wilder14 = df["Close"].ewm(span=14, adjust=False, min_periods=14).mean()
-        signal_disparity = df["Close"].iloc[-1] / wilder14.iloc[-1] * 100
-        signal_rsi = rsi(df["Close"]).iloc[-1]
+        wilder14 = indicator_df["Close"].ewm(span=14, adjust=False, min_periods=14).mean()
+        signal_disparity = indicator_df["Close"].iloc[-1] / wilder14.iloc[-1] * 100
+        signal_rsi = rsi14.iloc[-1]
 
         label, color = entry_signal(signal_disparity, signal_rsi)
 
@@ -321,22 +564,321 @@ def register_callbacks(app):
         latest_atrp14 = atrp14.iloc[-1]
         hv20_text = "N/A" if not np.isfinite(latest_hv20) else f"{latest_hv20:.2f}%"
         atrp14_text = "N/A" if not np.isfinite(latest_atrp14) else f"{latest_atrp14:.2f}%"
+        pullback_active = bool(pullback_signals.iloc[-1])
+        breakout_active = bool(breakout_signals.iloc[-1])
+
+        prior_low_5 = indicator_df["Low"].shift(1).rolling(5, min_periods=5).min().iloc[-1]
+        prior_low_10 = indicator_df["Low"].shift(1).rolling(10, min_periods=10).min().iloc[-1]
+        prior_high_20 = indicator_df["High"].shift(1).rolling(20, min_periods=20).max().iloc[-1]
+        prior_low_20 = indicator_df["Low"].shift(1).rolling(20, min_periods=20).min().iloc[-1]
+        latest_atr14 = atr14.iloc[-1]
+
+        pullback_stop = prior_low_5 - 0.25 * latest_atr14
+        pullback_target = prior_high_20
+        breakout_stop = prior_low_10
+        breakout_target = prior_high_20 + (prior_high_20 - prior_low_20)
+
+        def plan_text(active, stop, target):
+            if not active:
+                return "—"
+            stop_text = f"${stop:.2f}" if np.isfinite(stop) else "N/A"
+            target_text = f"${target:.2f}" if np.isfinite(target) else "N/A"
+            return f"Stop {stop_text} / Target {target_text}"
 
         signal_info = [
+            metric_card(
+                "ABC Correction",
+                (
+                    f"{visible_abc['type']} · C/A {visible_abc['c_to_a_percent']:.0f}%"
+                    if visible_abc else "No visible pattern"
+                ),
+                "#ef6c00" if visible_abc else "#000000",
+            ),
             metric_card("Disparity (14d)", disparity_text),
             metric_card("RSI (14d)", rsi_text),
             metric_card("HV20 (annualized)", hv20_text),
             metric_card("ATRP14", atrp14_text),
-            metric_card("Entry Signal", label, color),
+            metric_card("Mean Reversion", label, color),
             metric_card(
-                "Signals in Period",
+                "MR signals in period",
                 str(int(buy_signals.sum())),
                 SIGNAL_MARKER if buy_signals.any() else "#000000",
             ),
+            metric_card(
+                "Trend Pullback",
+                "BUY SETUP" if pullback_active else "NO SIGNAL",
+                RED if pullback_active else GREEN,
+            ),
+            metric_card(
+                "Pullback stop / target",
+                plan_text(pullback_active, pullback_stop, pullback_target),
+            ),
+            metric_card("Pullback signals in period", str(int(pullback_signals.sum()))),
+            metric_card(
+                "20-session Breakout",
+                "BUY SETUP" if breakout_active else "NO SIGNAL",
+                RED if breakout_active else GREEN,
+            ),
+            metric_card(
+                "Breakout stop / target",
+                plan_text(breakout_active, breakout_stop, breakout_target),
+            ),
+            metric_card("Breakout signals in period", str(int(breakout_signals.sum()))),
             html.Div(
-                "buy below 92 / 35, strong below 88 / 30",
-                style={"fontSize": "11px", "color": "#333333"}
+                [
+                    html.Div("Mean reversion: Disparity < 92 and RSI < 35; strong < 88 / 30."),
+                    html.Div("Pullback: rising SMA50; after recent EMA20 touch, close reclaims EMA20 and prior high."),
+                    html.Div("Breakout: close > prior 20-day high with volume >= 1.5x its prior 20-day average."),
+                    html.Div("Pullback stop: prior 5-day low minus 0.25 ATR14; target: prior 20-day high."),
+                    html.Div("Breakout stop: prior 10-day low; target: breakout level plus prior 20-day range height."),
+                ],
+                style={"fontSize": "11px", "color": "#333333", "lineHeight": "1.35"}
             )
         ]
 
-        return fig, hover_rows, fundamental_info, profit_info, signal_info
+        pattern_dates = [
+            index for index in df.index
+            if any(bool(matches.loc[index]) for matches in candle_patterns.values())
+        ]
+        latest_pattern_text = "None"
+        if pattern_dates:
+            latest_pattern_date = pattern_dates[-1]
+            latest_pattern_names = [
+                name for name, matches in candle_patterns.items()
+                if bool(matches.loc[latest_pattern_date])
+            ]
+            latest_pattern_text = (
+                f"{pd.Timestamp(latest_pattern_date).strftime('%Y-%m-%d')}: "
+                + ", ".join(latest_pattern_names)
+            )
+        signal_info.extend([
+            metric_card("Latest candle pattern", latest_pattern_text, "#1565c0" if pattern_dates else "#000000"),
+            html.Div(
+                [
+                    html.Div("Pin bar: wick >= 2x body; opposite wick <= body; close in outer 35% of range."),
+                    html.Div("Inside bar: current high and low are inside the previous candle's range."),
+                    html.Div("Engulfing: opposite-color candle body fully engulfs the previous body."),
+                    html.Div("Piercing line: bullish candle opens below prior close and closes above prior-body midpoint, below prior open."),
+                ],
+                style={"fontSize": "11px", "color": "#333333", "lineHeight": "1.35"}
+            ),
+        ])
+
+        return fig, hover_rows, fundamental_info, profit_info, signal_info, earnings_text
+
+    @app.callback(
+        Output("market-trend-panel", "children"),
+        Input("market-trend-refresh", "n_intervals"),
+    )
+    def update_market_trend(_refresh_count):
+        try:
+            breadth = sp500_breadth(int(time() // 3600))
+        except Exception:
+            return html.Div([
+                metric_card("S&P 500 trend meter", "Data unavailable", GRAY),
+                html.Div(
+                    "Could not load the current S&P 500 constituent prices.",
+                    style={"fontSize": "11px", "color": GRAY, "marginTop": "4px"},
+                ),
+            ], style={"marginBottom": "8px"})
+
+        percent = breadth["percent"]
+        if breadth["coverage_percent"] < 85:
+            status, color = "DATA INCOMPLETE", GRAY
+        elif percent > 50:
+            status, color = "UPTREND", "#2e7d32"
+        elif percent < 50:
+            status, color = "DOWNTREND", "#c62828"
+        else:
+            status, color = "NEUTRAL", "#edaa00"
+
+        bar = html.Div(
+            html.Div(style={
+                "width": f"{max(0, min(100, percent)):.1f}%",
+                "height": "100%",
+                "borderRadius": "5px",
+                "backgroundColor": color,
+            }),
+            style={
+                "height": "8px",
+                "backgroundColor": "#e5e9f0",
+                "borderRadius": "5px",
+                "margin": "5px 0",
+            },
+        )
+        coverage = (
+            f"{breadth['strong']} of {breadth['eligible']} available stocks above SMA130 "
+            f"({breadth['eligible']} of {breadth['constituents']} constituents covered). "
+            f"Threshold: 50% · Data through {breadth['data_date']}."
+        )
+        return html.Div([
+            html.Div([
+                metric_card("S&P 500 trend meter", f"{percent:.1f}% above SMA130", color),
+                metric_card("Market trend", status, color),
+            ], style={"display": "flex", "flexWrap": "wrap", "gap": "8px"}),
+            bar,
+            html.Div(coverage, style={"fontSize": "11px", "color": GRAY}),
+        ], style={
+            "padding": "7px",
+            "border": "1px solid #ddd",
+            "borderRadius": "8px",
+            "backgroundColor": "white",
+            "fontFamily": "Arial, Helvetica, sans-serif",
+        })
+
+    @app.callback(
+        Output("live-quote-panel", "children"),
+        Input("ticker-input", "value"),
+        Input("quote-refresh", "n_intervals"),
+    )
+    def update_live_quote(ticker, _refresh_count):
+        if not ticker:
+            return html.Div("Select a ticker to see its quote.", style={"color": GRAY})
+
+        stock = yf.Ticker(ticker)
+        try:
+            quote_info = stock.info or {}
+        except Exception:
+            quote_info = {}
+        try:
+            fast_info = stock.fast_info
+        except Exception:
+            fast_info = {}
+
+        sources = [quote_info, fast_info]
+
+        def quote_number(keys):
+            for source in sources:
+                for key in keys:
+                    try:
+                        value = source.get(key)
+                    except Exception:
+                        continue
+                    try:
+                        number = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if np.isfinite(number):
+                        return number
+            return None
+
+        price = quote_number(("regularMarketPrice", "currentPrice", "last_price", "lastPrice", "price"))
+        previous_close = quote_number(("regularMarketPreviousClose", "previousClose", "previous_close"))
+        day_low = quote_number(("regularMarketDayLow", "dayLow", "day_low"))
+        day_high = quote_number(("regularMarketDayHigh", "dayHigh", "day_high"))
+        bid = quote_number(("bid",))
+        ask = quote_number(("ask",))
+        currency = quote_info.get("currency") or quote_number(("currency",)) or "USD"
+
+        # Fall back to Yahoo's intraday candles if quote metadata omits the
+        # current price or today's range.
+        if price is None or day_low is None or day_high is None:
+            try:
+                intraday = stock.history(period="1d", interval="1m")
+                if not intraday.empty:
+                    if price is None:
+                        price = float(intraday["Close"].dropna().iloc[-1])
+                    if day_low is None:
+                        day_low = float(intraday["Low"].min())
+                    if day_high is None:
+                        day_high = float(intraday["High"].max())
+            except Exception:
+                pass
+
+        change = (
+            price - previous_close
+            if price is not None and previous_close is not None
+            else None
+        )
+        change_percent = (
+            change / previous_close * 100
+            if change is not None and previous_close not in (None, 0)
+            else None
+        )
+        up_color = "#2e7d32"
+        down_color = "#c62828"
+        change_color = up_color if change is not None and change >= 0 else down_color
+
+        def price_text(value):
+            return f"{value:,.2f}" if value is not None else "N/A"
+
+        price_display = price_text(price)
+        change_display = (
+            f"{change:+,.2f}  ({change_percent:+.2f}%)"
+            if change is not None and change_percent is not None
+            else "Change unavailable"
+        )
+        spread = ask - bid if ask is not None and bid is not None else None
+        spread_percent = spread / price * 100 if spread is not None and price not in (None, 0) else None
+        spread_display = (
+            f"{spread:,.2f} ({spread_percent:.3f}%)"
+            if spread is not None and spread_percent is not None
+            else "N/A"
+        )
+
+        range_position = None
+        if price is not None and day_low is not None and day_high is not None and day_high > day_low:
+            range_position = max(0, min(100, (price - day_low) / (day_high - day_low) * 100))
+
+        range_bar = html.Div("Today's range unavailable", style={"color": GRAY, "fontSize": "12px"})
+        if range_position is not None:
+            range_bar = html.Div([
+                html.Div(
+                    "▼",
+                    style={
+                        "position": "absolute",
+                        "left": f"{range_position:.1f}%",
+                        "top": "-14px",
+                        "transform": "translateX(-50%)",
+                        "fontSize": "14px",
+                        "color": change_color,
+                    },
+                ),
+                html.Div(
+                    style={
+                        "width": f"{range_position:.1f}%",
+                        "height": "100%",
+                        "borderRadius": "8px",
+                        "backgroundColor": change_color,
+                    },
+                ),
+            ], style={
+                "position": "relative",
+                "height": "8px",
+                "marginTop": "10px",
+                "borderRadius": "8px",
+                "backgroundColor": "#e5e9f0",
+            })
+
+        return html.Div([
+            html.Div([
+                html.Span(f"{ticker.upper()} · {currency}", style={"fontSize": "9px", "color": GRAY}),
+                html.Strong(price_display, style={"fontSize": "21px", "color": "#42464a"}),
+                html.Span(change_display, style={"fontSize": "12px", "color": change_color, "fontWeight": "bold"}),
+            ], style={"display": "flex", "alignItems": "baseline", "gap": "7px", "whiteSpace": "nowrap"}),
+            html.Div([
+                html.Span([html.Span("Ask ", style={"color": down_color}), html.Strong(price_text(ask), style={"color": down_color})]),
+                html.Span([html.Span("Bid ", style={"color": "#2855b7"}), html.Strong(price_text(bid), style={"color": "#2855b7"})]),
+                html.Span([html.Span("Spread ", style={"color": GRAY}), html.Strong(spread_display, style={"color": GRAY})]),
+            ], style={"display": "flex", "alignItems": "center", "gap": "12px", "fontSize": "11px", "whiteSpace": "nowrap"}),
+            html.Div([
+                html.Span("Today's Range", style={"fontSize": "10px", "color": "#42464a", "whiteSpace": "nowrap"}),
+                html.Span(price_text(day_low), style={"fontSize": "11px", "whiteSpace": "nowrap"}),
+                html.Div(range_bar, style={"flex": "1", "minWidth": "70px"}),
+                html.Span(price_text(day_high), style={"fontSize": "11px", "whiteSpace": "nowrap"}),
+            ], style={"display": "flex", "alignItems": "center", "gap": "8px", "flex": "1 1 250px"}),
+            html.Span(
+                f"Updated {pd.Timestamp.now().strftime('%H:%M:%S')}",
+                style={"fontSize": "8px", "color": GRAY, "whiteSpace": "nowrap", "marginLeft": "auto"},
+            ),
+        ], style={
+            "display": "flex",
+            "flexWrap": "wrap",
+            "alignItems": "center",
+            "gap": "8px 14px",
+            "padding": "6px 10px",
+            "border": "1px solid #d8dce2",
+            "borderRadius": "10px",
+            "backgroundColor": "white",
+            "fontFamily": "Arial, Helvetica, sans-serif",
+        })

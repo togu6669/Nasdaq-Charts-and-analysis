@@ -35,6 +35,7 @@ def register_callbacks(app):
         hv20 = daily.get("hv20")
         atrp14 = daily.get("atrp14")
         rsi14 = daily.get("rsi14")
+        candle_patterns = daily.get("candle_patterns", [])
 
         # Open: gap
         open_color = (
@@ -77,5 +78,8 @@ def register_callbacks(app):
             badge("RSI14", display_value(rsi14), "#6f42c1"),
             badge("Vol", f"{volume:,.0f}" if volume is not None else "—", "#17a2b8")
         ]
+
+        if candle_patterns:
+            badges.append(badge("Pattern", ", ".join(candle_patterns), "#1565c0"))
 
         return html.Div(badges, style={"display":"flex","flexWrap":"wrap","gap":"6px"})
